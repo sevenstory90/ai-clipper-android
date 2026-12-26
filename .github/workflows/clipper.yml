@@ -1,0 +1,40 @@
+name: AI Video Clipper
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: 'Masukkan Link Video (.mp4 / link publik)'
+        required: true
+        type: string
+
+jobs:
+  clip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ffmpeg & yt-dlp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install yt-dlp
+
+      - name: Jalankan AI Clipper
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python worker.py "${{ inputs.video_url }}"
+
+      - name: Upload Hasil Klip
+        uses: actions/upload-artifact@v4
+        with:
+          name: hasil-klip-ai
+          path: output_clip.mp4
+          retention-days: 7
