@@ -1,70 +1,102 @@
-import os
 import json
+import os
+import re
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 
-VIDEO_URL = sys.argv[1]  # URL video langsung (.mp4) atau file lokal
-GROQ_KEY = os.environ["GROQ_API_KEY"]
-GEMINI_KEY = os.environ["GEMINI_API_KEY"]
+VIDEO_URL = sys.argv[1]
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
-def run(cmd):
-    subprocess.run(cmd, shell=True, check=True)
+if not GROQ_KEY or not GEMINI_KEY:
+    raise RuntimeError("GROQ_API_KEY atau GEMINI_API_KEY kosong di GitHub Secrets.")
 
-# 1. Unduh video (gunakan yt-dlp agar mendukung link langsung maupun platform umum)
+def run(cmd, check=True):
+    print(f"$ {cmd}")
+    res = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+    if res.stdout:
+        print(res.stdout[-1000:])
+    if res.stderr:
+        print(res.stderr[-1500:])
+    if check and res.returncode != 0:
+        raise RuntimeError(f"Command gagal (code {res.returncode}): {cmd}")
+    return res
+
+# 1. Unduh video (coba curl dulu untuk URL .mp4 langsung, fallback ke yt-dlp)
 print("1. Mengunduh video...")
-run(f'yt-dlp -f "best[height<=720][ext=mp4]/best" -o "input.mp4" "{VIDEO_URL}"')
+dl = run(f'curl -fSL --max-time 180 -A "Mozilla/5.0" "{VIDEO_URL}" -o input.mp4', check=False)
+if dl.returncode != 0 or not os.path.exists("input.mp4") or os.path.getsize("input.mp4") < 10000:
+    run(f'yt-dlp --no-check-certificates -f "mp4/best" -o "input.mp4" "{VIDEO_URL}"')
 
-# 2. Ekstrak audio ringan untuk transkripsi
+# Cek durasi asli video via ffprobe
+probe = run(
+    'ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 input.mp4'
+)
+total_dur = float(probe.stdout.strip() or "15.0")
+print(f"Durasi video: {total_dur:.2f}s")
+
+# 2. Ekstrak audio
 print("2. Mengekstrak audio...")
 run('ffmpeg -y -i input.mp4 -vn -ar 16000 -ac 1 -b:a 32k audio.mp3')
 
-# 3. Transkripsi via Groq Whisper API
-print("3. Memproses transkripsi via Groq...")
-curl_cmd = (
-    f'curl -s https://api.groq.com/openai/v1/audio/transcriptions '
+# 3. Transkripsi via Groq Whisper
+print("3. Transkripsi via Groq...")
+run(
+    f'curl -sfS https://api.groq.com/openai/v1/audio/transcriptions '
     f'-H "Authorization: Bearer {GROQ_KEY}" '
     f'-F file="@audio.mp3" '
     f'-F model="whisper-large-v3" '
-    f'-F response_format="verbose_json" > transcript.json'
+    f'-F response_format="verbose_json" -o transcript.json'
 )
-run(curl_cmd)
 
-with open("transcript.json", "r") as f:
+with open("transcript.json", "r", encoding="utf-8") as f:
     transcript = json.load(f)
 
 segments_text = "\n".join(
-    [f"[{s['start']:.1f}s - {s['end']:.1f}s] {s['text']}" for s in transcript.get("segments", [])]
+    f"[{s.get('start', 0):.1f}s - {s.get('end', 0):.1f}s] {s.get('text', '')}"
+    for s in transcript.get("segments", [])
 )
 
-# 4. Pilih 1 klip terbaik via Gemini API
-print("4. Memilih momen terbaik via Gemini...")
-prompt = (
-    "Dari transkrip berikut, pilih SATU segmen paling menarik berdurasi 30 sampai 55 detik. "
-    "Jawab HANYA dalam format JSON tanpa markdown: "
-    '{"start": 10.5, "duration": 40.0, "title": "judul_singkat"}\n\n'
-    + segments_text[:12000]
-)
+# 4. Pilih segmen via Gemini (dengan fallback aman)
+start = 0.0
+duration = min(15.0, max(3.0, total_dur))
 
-req = urllib.request.Request(
-    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_KEY}",
-    data=json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode(),
-    headers={"Content-Type": "application/json"},
-)
-with urllib.request.urlopen(req) as resp:
-    res = json.loads(resp.read().decode())
+try:
+    print("4. Memilih highlight via Gemini...")
+    prompt = (
+        f"Durasi total video {total_dur:.1f} detik. Pilih 1 segmen paling menarik "
+        f"dengan durasi maksimal {min(45.0, total_dur):.1f} detik. "
+        'Balas HANYA JSON: {"start": 0.0, "duration": 10.0}\n\n'
+        + (segments_text[:8000] or "Tidak ada dialog, ambil bagian awal.")
+    )
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={GEMINI_KEY}"
+    )
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    text = payload["candidates"][0]["content"]["parts"][0]["text"]
+    match = re.search(r"\{.*?\}", text, re.S)
+    if match:
+        parsed = json.loads(match.group(0))
+        start = max(0.0, min(float(parsed.get("start", 0.0)), max(0.0, total_dur - 2.0)))
+        max_avail = max(1.0, total_dur - start)
+        duration = max(1.0, min(float(parsed.get("duration", duration)), max_avail))
+except (urllib.error.URLError, KeyError, ValueError, json.JSONDecodeError) as e:
+    print(f"Peringatan Gemini/JSON ({e}), pakai rentang fallback.")
 
-raw_text = res["candidates"][0]["content"]["parts"][0]["text"].strip()
-raw_text = raw_text.replace("```json", "").replace("```", "").strip()
-clip = json.loads(raw_text)
-print("Highlight terpilih:", clip)
-
-# 5. Potong & crop ke 9:16 menggunakan ffmpeg
-print("5. Merender klip 9:16...")
-start = clip["start"]
-duration = clip["duration"]
+# 5. Render 9:16 dengan dimensi genap (aman untuk libx264)
+print(f"5. Merender klip ({start:.2f}s, durasi {duration:.2f}s)...")
+vf = "crop=min(iw\\,ih*9/16):ih,scale=trunc(oh*9/16/2)*2:trunc(ih/2)*2"
 run(
-    f'ffmpeg -y -ss {start} -t {duration} -i input.mp4 '
-    f'-vf "crop=ih*9/16:ih" -c:v libx264 -preset fast -crf 24 -c:a aac output_clip.mp4'
+    f'ffmpeg -y -ss {start:.2f} -t {duration:.2f} -i input.mp4 '
+    f'-vf "{vf}" -c:v libx264 -preset veryfast -crf 24 -c:a aac -movflags +faststart output_clip.mp4'
 )
-print("Selesai! File tersimpan di output_clip.mp4")
+print("Selesai! output_clip.mp4 siap diupload.")
